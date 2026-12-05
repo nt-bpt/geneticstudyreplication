@@ -80,7 +80,7 @@ ROOT = _FOUND_ROOT or (_BASE / REPO_DIR)
 # replaced during an update, skills disagree about what the library provides and
 # the symptom appears far from the cause, so each result records this version and
 # require() refuses to build on results from a different one.
-PIPELINE_VERSION = "2026-11-09"
+PIPELINE_VERSION = "2026-11-20b"
 RESULTS = ROOT / "results"
 LOGS = ROOT / "logs"
 DONE_STATUSES = ("OK", "WARN", "SKIPPED")
@@ -98,6 +98,14 @@ DEFAULTS = {
     "MIN_FREE_GB": "100",
     # reference genome (GRCh38, chr-prefixed, same build as the 1000G panel)
     "REFERENCE_FASTA": "",
+    # Each *_URL may list several whitespace-separated mirrors; the first that
+    # works is used. Only EMBL-EBI is set as a default, because those are the
+    # locations the data's own paper gives for these files, and it cites them
+    # over http -- this host serves FTP and HTTP, not HTTPS. The panel lists
+    # the ftp:// copy as a second mirror, which also avoids HTTP inspection on
+    # networks that truncate large responses. The NCBI and AWS copies use a
+    # different layout and mainly carry the CRAM alignments, so confirm a
+    # mirror's path before adding it; see README.md.
     "REFERENCE_URL": "http://ftp.1000genomes.ebi.ac.uk/vol1/ftp/technical/reference/"
                      "GRCh38_reference_genome/GRCh38_full_analysis_set_plus_decoy_hla.fa",
     "ALIGNER": "bwa",
@@ -105,6 +113,9 @@ DEFAULTS = {
     "MIN_DP": "8", "MAX_DP_FACTOR": "2.5", "MIN_MEAN_DEPTH": "10",
     # 1000 Genomes phased panel and cohort
     "PANEL_URL_TEMPLATE": "http://ftp.1000genomes.ebi.ac.uk/vol1/ftp/data_collections/"
+                          "1000G_2504_high_coverage/working/20220422_3202_phased_SNV_INDEL_SV/"
+                          "1kGP_high_coverage_Illumina.{chrom}.filtered.SNV_INDEL_SV_phased_panel.vcf.gz"
+                          " ftp://ftp.1000genomes.ebi.ac.uk/vol1/ftp/data_collections/"
                           "1000G_2504_high_coverage/working/20220422_3202_phased_SNV_INDEL_SV/"
                           "1kGP_high_coverage_Illumina.{chrom}.filtered.SNV_INDEL_SV_phased_panel.vcf.gz",
     "PANEL_SAMPLES_URL": "http://ftp.1000genomes.ebi.ac.uk/vol1/ftp/data_collections/"
@@ -123,12 +134,20 @@ DEFAULTS = {
     "SINGER_NE": "1e4", "SINGER_MU": "1.2e-8", "SINGER_RATIO": "1",
     "SINGER_WINDOW_BP": "1000000", "SINGER_MIN_SITES": "100",
     "SINGER_N_SAMPLES": "100", "SINGER_THIN": "20", "SINGER_JOBS": "4",
-    "SINGER_USE_SAMPLE": "last",
+    "SINGER_USE_SAMPLE": "last", "SINGER_PRUNE_WINDOWS": "1",
     "SINGER_CMD_TEMPLATE": "{singer_dir}/singer_master -Ne {ne} -m {mu} -ratio {ratio} "
                            "-vcf {vcf_prefix} -output {out_prefix} -start {start} -end {end} "
                            "-n {n_samples} -thin {thin}",
+    # Only the last posterior sample is converted. The per-window tree
+    # sequences are never read again -- merging works from the nodes/branches/
+    # muts text files and TRACE reads the merged whole-chromosome ARGs -- so
+    # converting all of them wrote hundreds of gigabytes and hours of CPU for
+    # one file's worth of use, which is to prove that tskit accepts SINGER's
+    # output. To convert every sample anyway, set the full template in
+    # repo/config.env with -start 0 -end {last_sample}.
     "SINGER_CONVERT_TEMPLATE": "{singer_dir}/convert_to_tskit -input {out_prefix} "
-                               "-output {out_prefix} -start 0 -end {last_sample} -step 1",
+                               "-output {out_prefix} -start {last_sample} "
+                               "-end {last_sample} -step 1",
     # TRACE
     "TRACE_SOFTWARE_RECORD": "21541833", "TRACE_PIPELINE_RECORD": "20213447",
     "TRACE_DATA_RECORD": "19685110",
@@ -459,7 +478,7 @@ def ancestral_fasta(step, chrom):
     adir = data(cfg, "ancestral", "x").parent
     fa = next(adir.rglob(f"*ancestor_{n}.fa"), None)
     if not fa:
-        tarp = download(step, url, data(cfg, "ancestral", url.rsplit("/", 1)[-1]))
+        tarp = download(step, url, data(cfg, "ancestral", url_name(url)))
         extract(step, tarp, adir, members=[f"_ancestor_{n}.fa"])
         fa = next(adir.rglob(f"*ancestor_{n}.fa"), None)
         if not fa:
@@ -711,26 +730,143 @@ def nonempty(path):
     return p.exists() and p.stat().st_size > 0
 
 
-def download(step, url, dest):
-    dest = Path(dest)
-    if nonempty(dest):
-        step.log(f"already downloaded: {rel(dest)}", echo=False)
-        return dest
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    part = dest.with_name(dest.name + ".part")
-    step.log(f"downloading {url}")
-    if have("curl"):
+def url_list(value):
+    """A *_URL setting may hold several whitespace-separated mirrors."""
+    return [u for u in str(value).split() if u]
+
+
+def url_name(value):
+    """Local file name for a URL setting, taken from the first mirror."""
+    urls = url_list(value)
+    if not urls:
+        return "download"
+    return urls[0].rstrip("/").rsplit("/", 1)[-1] or "download"
+
+
+def url_suffix(value, suffix):
+    """Append a suffix to every mirror, e.g. to fetch each one's .tbi index."""
+    return " ".join(u + suffix for u in url_list(value))
+
+
+def verify_file(path, name=None):
+    """Is this a complete, readable archive? Returns (ok, reason).
+
+    A download can finish and still be wrong: a proxy can cut a large transfer
+    short, and resuming onto a partial file that is already corrupt only makes
+    it longer. Compressed formats carry their own integrity check, so use it.
+
+    `name` chooses which check to apply and defaults to the file's own name.
+    Pass the final name when testing a temporary file: a ".part" suffix would
+    otherwise match no format and every check would be skipped.
+    """
+    path = Path(path)
+    name = (name or path.name).lower()
+    if name.endswith((".gz", ".bgz", ".tgz")):
+        if have("gzip"):
+            # through stdin, so the temporary file's suffix cannot confuse gzip
+            with open(path, "rb") as fh:
+                r = subprocess.run(["gzip", "-t"], stdin=fh,
+                                   capture_output=True, text=True)
+            if r.returncode != 0:
+                return False, (r.stderr or r.stdout or "gzip reports the file is damaged").strip()
+        else:
+            try:
+                with gzip.open(path, "rb") as f:
+                    while f.read(1 << 22):
+                        pass
+            except Exception as e:  # noqa: BLE001
+                return False, f"{type(e).__name__}: {e}"
+    elif name.endswith((".zip", ".jar")):
+        try:
+            with zipfile.ZipFile(path) as z:
+                bad = z.testzip()
+            if bad:
+                return False, f"damaged member {bad}"
+        except Exception as e:  # noqa: BLE001
+            return False, f"{type(e).__name__}: {e}"
+    return True, ""
+
+
+def _fetch_one(step, url, part):
+    """One attempt at one URL, resuming a partial file where the tool allows."""
+    if url.startswith("s3://"):
+        if not have("aws"):
+            raise StepError("the AWS CLI is needed for an s3:// URL: pip install awscli")
+        step.run(["aws", "s3", "cp", "--no-sign-request", "--only-show-errors",
+                  url, str(part)])
+    elif have("curl"):
         step.run(["curl", "-fL", "--retry", "5", "--retry-delay", "15", "-C", "-",
-                  "-sS", "-o", str(part), url])
+                  "--connect-timeout", "60", "-sS", "-o", str(part), url])
     elif have("wget"):
         step.run(["wget", "-c", "-q", "-O", str(part), url])
     else:
         with urllib.request.urlopen(url) as r, open(part, "wb") as f:
             shutil.copyfileobj(r, f, 1 << 20)
     if not nonempty(part):
-        step.fail(f"download produced an empty file: {url}")
-    part.replace(dest)
-    return dest
+        raise StepError(f"download produced an empty file: {url}")
+
+
+def download(step, url, dest):
+    """Download to dest, trying each mirror in turn.
+
+    `url` may be several whitespace-separated URLs. The first that works wins;
+    http(s), ftp and s3:// (via the AWS CLI, unsigned) are all accepted. Large
+    reference files come from hosts that are regularly slow or briefly
+    unavailable, and a run that has already taken days should not die because
+    one of them did.
+    """
+    dest = Path(dest)
+    if nonempty(dest):
+        step.log(f"already downloaded: {rel(dest)}", echo=False)
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    urls = [u for u in str(url).split() if u]
+    if not urls:
+        step.fail(f"no URL given for {rel(dest)}")
+    errors = []
+    for i, u in enumerate(urls, 1):
+        # A stale .part from an earlier run can be the whole problem: resuming
+        # onto corrupt bytes fails, or succeeds and yields a file that never
+        # checksums. So each mirror gets a second attempt from a clean start.
+        stale = part.exists()
+        if stale:
+            step.log(f"a partial file already exists ({part.stat().st_size:,} bytes); "
+                     "resuming it first")
+        for attempt in (1, 2):
+            if attempt == 2:
+                part.unlink(missing_ok=True)
+                step.log("starting this download again from the beginning")
+            step.log(f"downloading {u}"
+                     + (f" (mirror {i} of {len(urls)})" if len(urls) > 1 else ""))
+            failed = None
+            try:
+                _fetch_one(step, u, part)
+            except StepError as e:
+                failed = f"{u}: {str(e)[:150]}"
+            if failed is None:
+                ok, why = verify_file(part, dest.name)
+                if ok:
+                    step.log(f"downloaded {part.stat().st_size:,} bytes, "
+                             "integrity check passed")
+                    if i > 1 or attempt > 1:
+                        step.warn(f"{rel(dest)} needed mirror {i} attempt {attempt}; earlier "
+                                  "attempts failed: " + "; ".join(errors)[:280])
+                    part.replace(dest)
+                    return dest
+                failed = (f"{u}: transferred {part.stat().st_size:,} bytes but the file is "
+                          f"incomplete or damaged ({why[:80]})")
+            errors.append(failed)
+            step.log(failed)
+            # worth one clean retry when a stale partial could be to blame, or
+            # when what arrived failed its integrity check
+            if attempt == 1 and (stale or "damaged" in failed):
+                continue
+            part.unlink(missing_ok=True)
+            break
+    part.unlink(missing_ok=True)   # never leave damaged bytes for the next run
+    step.fail(f"could not download a complete {rel(dest)} from {len(urls)} mirror(s), "
+              f"{len(errors)} attempt(s). " + " | ".join(errors[-4:]))
 
 
 def extract(step, archive, dest_dir, members=None):
@@ -790,6 +926,123 @@ def work(cfg, *parts):
     p = cfg.dir("WORK_DIR").joinpath(*parts)
     p.parent.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def merge_picks(cfg):
+    """Which posterior samples of each window are merged into whole-chromosome ARGs.
+
+    Taken from the second half of the chain, evenly spaced, so they are past
+    the early iterations and not immediate neighbours. Skill 10 merges these
+    and prune_arg_windows.py keeps exactly these, so both must agree: change
+    this in one place only.
+    """
+    n = cfg.int("SINGER_N_SAMPLES")
+    k = max(1, cfg.int("SINGER_MERGE_SAMPLES"))
+    if k <= 1:
+        return [n - 1]
+    lo = n // 2
+    span = max(1, n - 1 - lo)
+    return sorted({min(lo + round(i * span / (k - 1)), n - 1) for i in range(k)})
+
+
+# What SINGER writes per posterior sample, from Sampler.cpp: singer_nodes_7.txt,
+# singer_branches_7.txt, singer_muts_7.txt, singer_recombs_7.txt. Per-sample tree
+# sequences are singer_7.trees. This is an allowlist of what may be deleted, not a
+# pattern sweep: anything else in a window folder -- singer_coordinates.txt, the
+# _start_/_fast_ files written once at the head of the chain, the markers, the log,
+# anything a future release adds -- is never considered.
+_PER_SAMPLE_TEXT = re.compile(r"^singer_(?:nodes|branches|muts|recombs)_(\d+)\.txt$")
+_PER_SAMPLE_TREES = re.compile(r"^singer_(\d+)\.trees$")
+
+# merge_ARG.py (verified against SINGER 0.1.9) reads exactly these three per window.
+MERGE_KINDS = ("nodes", "branches", "muts")
+
+
+def window_prunable(wdir, picks, trees_only=False):
+    """(files in a finished window that nothing will read again, total bytes).
+
+    SINGER samples the posterior of a window SINGER_N_SAMPLES times and writes
+    nodes/branches/muts/recombs text for every sample; the converter can write a
+    .trees for every sample as well. SINGER's own merge_ARG.py reads only the
+    nodes, branches and muts of the samples being merged, and every skill after
+    10 reads only the merged whole-chromosome ARGs. On a whole genome the rest is
+    hundreds of gigabytes of dead weight.
+
+    Returns nothing at all unless the window is finished and every file of every
+    picked sample is present and non-empty, so pruning cannot leave behind a
+    window that can no longer be merged. The picked samples keep their recombs
+    file too, so a kept sample can still be converted to tskit on its own.
+    """
+    wdir = Path(wdir)
+    if not (wdir / "DONE").exists():
+        return [], 0
+    for i in picks:
+        for kind in MERGE_KINDS:
+            if not nonempty(wdir / f"singer_{kind}_{i}.txt"):
+                return [], 0
+    out, total = [], 0
+    try:
+        listing = sorted(wdir.iterdir())
+    except OSError:
+        return [], 0
+    for p in listing:
+        m = None if trees_only else _PER_SAMPLE_TEXT.match(p.name)
+        if not ((m and int(m.group(1)) not in picks) or _PER_SAMPLE_TREES.match(p.name)):
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue        # deleted underneath us: skill 10 prunes while this scans
+        if not p.is_file():
+            continue
+        out.append(p)
+        total += st.st_size
+    return out, total
+
+
+PRUNE_RECORD = "pruned_samples.json"
+
+
+def pruned_record(cfg):
+    """{"kept": [...]} if any window has been pruned, else None."""
+    return read_json(work(cfg, "arg", PRUNE_RECORD))
+
+
+def write_pruned_record(cfg, picks, partial=False):
+    """Record which posterior samples survive pruning, merging with any earlier run.
+
+    Pruning deletes every sample outside `picks`, so a second prune with a
+    smaller `picks` genuinely narrows what is on disk and the record narrows
+    with it. `partial` says only some chromosomes were pruned, in which case
+    the record cannot narrow -- the untouched chromosomes still hold everything.
+    """
+    prev = pruned_record(cfg) or {}
+    old = set(prev.get("kept", picks))
+    kept = sorted(old | set(picks)) if partial else sorted(old & set(picks))
+    note = ("posterior samples kept when unused SINGER output was deleted. "
+            "Merging can only use these.")
+    if partial or prev.get("partial"):
+        note += (" Pruning was limited to some chromosomes, so this is the union across "
+                 "them: a chromosome pruned with fewer samples holds only those.")
+    write_json(work(cfg, "arg", PRUNE_RECORD),
+               {"kept": kept or sorted(picks), "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "partial": bool(partial or prev.get("partial")), "note": note})
+    return kept or sorted(picks)
+
+
+def prune_window(cfg, wdir, picks):
+    """Delete what window_prunable finds, if SINGER_PRUNE_WINDOWS is on."""
+    if cfg.get("SINGER_PRUNE_WINDOWS") != "1":
+        return 0, 0
+    files, total = window_prunable(wdir, picks)
+    gone = 0
+    for p in files:
+        try:
+            p.unlink()
+            gone += 1
+        except OSError:
+            total -= 0  # a file that will not delete is not worth failing a window over
+    return gone, total
 
 
 def data(cfg, *parts):

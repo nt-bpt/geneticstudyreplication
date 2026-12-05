@@ -20,7 +20,7 @@ def beagle_jar(step):
         return jar
     url = cfg.get("BEAGLE_URL")
     try:
-        return pc.download(step, url, pc.tools(cfg, "beagle", url.rsplit("/", 1)[-1]))
+        return pc.download(step, url, pc.tools(cfg, "beagle", pc.url_name(url)))
     except pc.StepError:
         step.fail("could not download Beagle. The jar name changes with each release: open "
                   "https://faculty.washington.edu/browning/beagle/beagle.html, copy the current "

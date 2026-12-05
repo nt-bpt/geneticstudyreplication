@@ -14,7 +14,7 @@ NAME = "15-annotate-genes"
 
 def load_genes(step, chroms):
     url = step.cfg.get("GENCODE_URL")
-    gtf = pc.download(step, url, pc.data(step.cfg, "annotation", url.rsplit("/", 1)[-1]))
+    gtf = pc.download(step, url, pc.data(step.cfg, "annotation", pc.url_name(url)))
     genes = {c: [] for c in chroms}
     with pc.open_text(gtf) as f:
         for line in f:

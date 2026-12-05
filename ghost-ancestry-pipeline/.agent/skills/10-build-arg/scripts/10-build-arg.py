@@ -54,7 +54,7 @@ def pick_trees(wdir, which):
     return files[-1][1]
 
 
-def run_window(step, w, singer_dir):
+def run_window(step, w, singer_dir, picks):
     cfg = step.cfg
     wdir = pc.work(cfg, "arg", w["chrom"], f"w{w['start']}", "x").parent
     done = wdir / "DONE"
@@ -85,6 +85,12 @@ def run_window(step, w, singer_dir):
     if not pick_trees(wdir, "last"):
         return w, f"no .trees file written in {pc.rel(wdir)} (window log: {pc.rel(log)})"
     done.write_text("ok\n")
+    # Keep only what merging needs. A whole genome at 100 posterior samples
+    # writes well over a terabyte otherwise, and nothing reads the rest.
+    gone, freed = pc.prune_window(cfg, wdir, picks)
+    if gone:
+        w["freed_bytes"] = freed
+        w["pruned"] = True
     return w, None
 
 
@@ -334,21 +340,31 @@ def work_singer(step, per):
                          "windows_too_few_sites": len(skipped)})
     step.log(f"{len(all_w)} windows to build, {len(skipped)} skipped (< {min_sites} sites)")
 
-    errors, finished, ok, stopped = [], 0, 0, False
+    picks = pc.merge_picks(cfg)
+    step.log(f"posterior samples kept per window: {picks} (SINGER_MERGE_SAMPLES="
+             f"{cfg.get('SINGER_MERGE_SAMPLES')} of SINGER_N_SAMPLES={cfg.get('SINGER_N_SAMPLES')})")
+    errors, finished, ok, stopped, freed = [], 0, 0, False, 0
+    pruned_recorded = pc.pruned_record(cfg) is not None
     jobs = max(1, cfg.int("SINGER_JOBS"))
     give_up = max(4, 2 * jobs)  # all of the first N windows failed -> the setup is wrong
     with ThreadPoolExecutor(max_workers=jobs) as ex:
-        futs = [ex.submit(run_window, step, w, str(singer_dir)) for w in all_w]
+        futs = [ex.submit(run_window, step, w, str(singer_dir), picks) for w in all_w]
         for f in as_completed(futs):
             if f.cancelled():
                 continue
             w, err = f.result()
             finished += 1
+            freed += w.get("freed_bytes", 0)
+            if w.get("pruned") and not pruned_recorded:
+                pruned_recorded = True
+                pc.write_pruned_record(cfg, picks)
             if err:
                 errors.append(f"{w['chrom']}:{w['start']}-{w['end']}: {err}")
             else:
                 ok += 1
-            step.progress(f"{finished}/{len(all_w)} SINGER windows processed, {len(errors)} failed")
+            step.progress(f"{finished}/{len(all_w)} SINGER windows processed, {len(errors)} failed"
+                          + (f", {freed / 1e9:.0f} GB of unused posterior samples deleted"
+                             if freed else ""))
             if ok == 0 and len(errors) >= give_up and not stopped:
                 stopped = True
                 for other in futs:
@@ -365,15 +381,12 @@ def work_singer(step, per):
     # chromosome, not separate windows. SINGER's own merge_ARG.py does this,
     # and merging reuses sampling that has already been done.
     merge_script = pc.patched_merge_script(step, singer_dir)
-    n_samples = cfg.int("SINGER_N_SAMPLES")
-    k = max(1, cfg.int("SINGER_MERGE_SAMPLES"))
-    # take the chosen samples from the second half of the chain, evenly spaced,
-    # so they are past the early iterations and not immediate neighbours
-    lo = n_samples // 2
-    span = max(1, n_samples - 1 - lo)
-    picks = sorted({lo + round(i * span / max(1, k - 1)) for i in range(k)}) if k > 1 else [n_samples - 1]
-    picks = [min(p, n_samples - 1) for p in picks]
-    step.metrics.update({"merge_samples": picks, "windows_merged": len(all_w)})
+    step.metrics.update({"merge_samples": picks, "windows_merged": len(all_w),
+                         "pruned_bytes": freed})
+    if freed:
+        step.warn(f"SINGER_PRUNE_WINDOWS is on, so {freed / 1e9:.0f} GB of posterior samples "
+                  f"that merging does not use was deleted as each window finished. The samples "
+                  f"kept are {picks}; see work/arg/{pc.PRUNE_RECORD}.")
 
     rows, analysed = [], 0
     for chrom in cfg.chromosomes():
@@ -395,6 +408,16 @@ def work_singer(step, per):
                         continue
                     table.append(" ".join(str(f) for f in trio) + f" {w['start']}")
                 if missing:
+                    rec = pc.pruned_record(cfg)
+                    kept = (rec or {}).get("kept") or []
+                    if kept and s_i not in kept:
+                        step.fail(
+                            f"posterior sample {s_i} is not on disk because unused SINGER output "
+                            f"was deleted to save space; the samples kept are {kept}. "
+                            "SINGER_MERGE_SAMPLES must be set to a value whose samples are all "
+                            "in that list -- halving it repeatedly stays inside the list, other "
+                            "values do not -- or the windows must be sampled again. "
+                            f"See work/arg/{pc.PRUNE_RECORD}.")
                     step.fail(f"{len(missing)} window(s) have no SINGER output for posterior "
                               f"sample {s_i} (first: {missing[0]}). Lower SINGER_MERGE_SAMPLES, "
                               "or check that SINGER_N_SAMPLES matches what was actually sampled.")

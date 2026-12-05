@@ -51,7 +51,7 @@ def pick_cohort(step, ped):
 def prepare_maps(step, chroms):
     cfg = step.cfg
     url = cfg.get("GENETIC_MAP_URL")
-    zpath = pc.download(step, url, pc.data(cfg, "maps", url.rsplit("/", 1)[-1]))
+    zpath = pc.download(step, url, pc.data(cfg, "maps", pc.url_name(url)))
     mdir = pc.extract(step, zpath, pc.data(cfg, "maps", "extracted"))
     for chrom in chroms:
         dest = pc.map_file(cfg, chrom)
@@ -84,11 +84,11 @@ def work(step):
         sites = pc.work(cfg, "panel", f"sites.{chrom}.tsv.gz")
         if not (pc.nonempty(snps) and pc.nonempty(str(sites) + ".tbi")):
             url = cfg.get("PANEL_URL_TEMPLATE").format(chrom=chrom, n=pc.chrom_number(chrom))
-            raw = pc.data(cfg, "panel", url.rsplit("/", 1)[-1])
+            raw = pc.data(cfg, "panel", pc.url_name(url))
             step.progress(f"{chrom}: downloading 1000 Genomes phased panel ({i}/{len(chroms)})")
             pc.download(step, url, raw)
             try:
-                pc.download(step, url + ".tbi", Path(str(raw) + ".tbi"))
+                pc.download(step, pc.url_suffix(url, ".tbi"), Path(str(raw) + ".tbi"))
             except pc.StepError:
                 pc.index_vcf(step, raw)
             step.progress(f"{chrom}: keeping biallelic SNPs")

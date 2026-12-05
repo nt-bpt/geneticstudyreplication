@@ -37,11 +37,11 @@ def archaic_vcf(step, name, chrom):
     if not tmpl:
         step.fail(f"ARCHAIC_URL_{name} is not set in repo/config.env")
     url = tmpl.format(n=pc.chrom_number(chrom), chrom=chrom)
-    dest = pc.data(cfg, "archaic", name, url.rsplit("/", 1)[-1])
+    dest = pc.data(cfg, "archaic", name, pc.url_name(url))
     pc.download(step, url, dest)
     if not (Path(str(dest) + ".tbi").exists() or Path(str(dest) + ".csi").exists()):
         try:
-            pc.download(step, url + ".tbi", Path(str(dest) + ".tbi"))
+            pc.download(step, pc.url_suffix(url, ".tbi"), Path(str(dest) + ".tbi"))
         except pc.StepError:
             step.run(["tabix", "-f", "-p", "vcf", str(dest)])
     return dest
@@ -68,7 +68,7 @@ def work(step):
     pc.require(step, "08-build-cohort")
     cm = crossmap(step)
     chain_url = cfg.get("CHAIN_URL")
-    chain = pc.download(step, chain_url, pc.data(cfg, "liftover", chain_url.rsplit("/", 1)[-1]))
+    chain = pc.download(step, chain_url, pc.data(cfg, "liftover", pc.url_name(chain_url)))
     names = cfg.list("ARCHAIC_GENOMES")
     if not any(n.startswith("NEA") for n in names) or not any(n.startswith("DEN") for n in names):
         step.fail("ARCHAIC_GENOMES needs at least one NEA_* and one DEN_* genome")

@@ -38,7 +38,7 @@ def work(step):
     else:
         url = cfg.get("REFERENCE_URL")
         step.progress("downloading GRCh38 reference (about 3 GB)")
-        fasta = pc.download(step, url, pc.data(cfg, "reference", url.rsplit("/", 1)[-1]))
+        fasta = pc.download(step, url, pc.data(cfg, "reference", pc.url_name(url)))
         source = url
     fasta = writable_copy(step, fasta)
     if str(fasta).endswith(".gz"):

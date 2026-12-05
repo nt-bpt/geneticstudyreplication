@@ -27,6 +27,44 @@ introgression event, using the real tools, and reports how much of the planted
 signal was recovered. See `testdata/README.md` for what it does and does not
 prove.
 
+## When a download fails
+
+The reference files are large and their hosts are sometimes slow or briefly
+unavailable. Every `*_URL` setting accepts several whitespace-separated
+mirrors and the first that works is used, so a failure part-way through a long
+run does not end it.
+
+Every download is integrity-checked before it is accepted: compressed files
+are tested with `gzip -t` (or the zip equivalent), so a transfer that a proxy
+cut short is rejected rather than handed to `bcftools`. Partial files resume,
+but a partial file that is itself corrupt cannot be repaired by resuming onto
+it, so each mirror also gets one clean attempt from the beginning. Nothing
+damaged is left on disk for the next run to resume. The defaults list EMBL-EBI, NCBI and the public AWS
+bucket `s3://1000genomes`; `s3://` URLs need the AWS CLI (`pip install
+awscli`) and are fetched unsigned, with no AWS account. Partial downloads
+resume, so rerunning the skill continues rather than starting over.
+
+Only EMBL-EBI URLs are set as defaults, because those are the locations given
+in the key resources table of the data's own paper (Byrska-Bishop et al.,
+*Cell* 2022). Note that `ftp.1000genomes.ebi.ac.uk` serves **FTP and HTTP, not
+HTTPS**, which is why the defaults use `http://`; the panel also lists the
+`ftp://` copy as a second mirror, which is worth having where a network
+inspects or truncates large HTTP responses. For an HTTPS route to the same
+submission, use the ENA accession `PRJEB55077` on `www.ebi.ac.uk`. The NCBI and AWS copies exist but are **not** a flat mirror of
+the EBI tree: the paper lists them as
+`https://ftp-trace.ncbi.nlm.nih.gov/1000genomes/ftp/1000G_2504_high_coverage/`
+and `s3://1000genomes/1000G_2504_high_coverage/` — no `data_collections/`
+level — and lists them for the **CRAM alignment files**, not for the phased
+panel. So confirm a path before adding it as a mirror:
+
+```
+aws s3 ls --no-sign-request s3://1000genomes/1000G_2504_high_coverage/
+curl -s https://ftp-trace.ncbi.nlm.nih.gov/1000genomes/ftp/1000G_2504_high_coverage/ | grep -o 'href="[^"]*"'
+```
+
+If the phased panel is not under those prefixes, it is only at EBI, and the
+answer to a failing download is to retry rather than to switch host.
+
 ## Before publishing this anywhere
 
 Read `repo/THIRD-PARTY.md`. The short version: the pipeline bundles no other
@@ -43,7 +81,6 @@ The agent's working directory holds two folders: `.agent/skills/` (the skills) a
 
 ```
 <working directory>/          start the agent here
-├── AGENTS.md                 instructions for the agent (use as its instruction)
 ├── .agent/skills/
 │   └── NN-name/              one ADK skill per folder (17 in all)
 │       ├── SKILL.md            frontmatter `name: NN-name` (matches the folder)
@@ -53,6 +90,7 @@ The agent's working directory holds two folders: `.agent/skills/` (the skills) a
 └── repo/
     ├── config.env            your settings (copy of config.env.example)
     ├── config.env.example
+    ├── AGENTS.md             instructions for the agent (use as its instruction)
     ├── adk_agent_example.py  example ADK agent wiring
     ├── requirements.txt      Python packages (pip)
     ├── testdata/             simulated test data with known truth, and a checker
@@ -65,6 +103,70 @@ The agent's working directory holds two folders: `.agent/skills/` (the skills) a
 Skill names follow ADK's rule: lowercase letters, digits and single hyphens, matching the
 folder name. The agent calls `run_skill_script` with `skill_name` = `NN-name` and
 `file_path` = `scripts/NN-name.py`; the JSON result comes back in the tool's `stdout`.
+
+## Disk space with SINGER
+
+SINGER samples the posterior of each 1 Mb window `SINGER_N_SAMPLES` times (100 by default)
+and writes nodes/branches/muts text for every sample. On a whole genome that is about
+2,700 windows, and in practice around **600 MB per window, so roughly 1.4 TB** by the end.
+
+Almost none of it is read again. Merging builds whole-chromosome ARGs from the
+`SINGER_MERGE_SAMPLES` samples it actually merges (4 by default: samples 50, 66, 83 and
+99 of 100), and every skill after 10 reads only those merged files. So about 96% of that
+1.4 TB is dead weight.
+
+Two things keep it under control:
+
+* `SINGER_PRUNE_WINDOWS=1` (the default) deletes a window's unused posterior samples as
+  soon as that window finishes, which holds the total to roughly 60 GB instead of 1.4 TB.
+* `SINGER_CONVERT_TEMPLATE` converts only the last posterior sample to tskit, because the
+  per-window tree sequences are never read either — merging works from the text files.
+  Converting all 100 cost hours of CPU and about half the disk per window for one file's
+  worth of use, which is to prove tskit accepts SINGER's output.
+
+To reclaim space from a run that has already filled the disk, including one still going:
+
+```
+python prune_arg_windows.py            # dry run: reports what it would delete
+python prune_arg_windows.py --delete
+```
+
+`--trees-only` is the cautious first step: it deletes only the per-window `.trees` files,
+which nothing in the pipeline reads at all, keeps every posterior sample, and still recovers
+about half the space. No decision about merge samples is needed for it.
+
+What the full prune keeps and deletes, exactly:
+
+* kept — the `nodes`, `branches`, `muts` *and* `recombs` files of each merged sample, so a
+  kept sample can still be converted on its own; `singer_coordinates.txt`; the `_start_`
+  and `_fast_start_` files; the markers and the window log; anything else whatsoever.
+* deleted — `singer_{nodes,branches,muts,recombs}_<i>.txt` for samples that are not merged,
+  and `singer_<i>.trees` for every sample.
+
+It is an allowlist of those two name patterns, not a sweep, so a file this does not
+recognise is kept rather than guessed at. A window is touched only if it is marked DONE and
+every merged sample is present and non-empty, so it is safe to run while skill 10 is still
+working — it skips the windows in flight — and it cannot leave a window that can no longer
+be merged.
+
+Verified by merging two windows with SINGER 0.1.9's own `merge_ARG.py` before and after
+pruning: the resulting tree sequences are identical apart from the UUID tskit stamps into
+every file it writes.
+
+**Decide `SINGER_MERGE_SAMPLES` before pruning.** Pruning keeps exactly the samples that
+number selects, and the spacing is recomputed from scratch for each value, so most later
+changes ask for samples that are gone. After pruning at 4 (samples 50, 66, 83, 99), only
+halving works — 2 gives 50 and 99, 1 gives 99 — while 3 asks for sample 74 and fails.
+Skill 10 says so explicitly if it happens, and `work/arg/pruned_samples.json` records what
+survives. `--keep 40,75` holds extra samples in reserve.
+
+The merged output is small by comparison. One whole-chromosome ARG for a five-population
+cohort is a few hundred MB, so 4 posterior samples × 24 chromosomes is tens of GB. Measure
+it on one chromosome before committing the disk:
+
+```
+ls -l work/arg/chr22/merged/
+```
 
 ## How the scripts work under ADK
 
@@ -161,7 +263,9 @@ my sandbox, nor with a live model driving the calls. Check these first, on the c
 
 ## Scale
 
-A whole genome needs roughly 300–500 GB of free disk. Alignment takes about a day at 30x
+A whole genome needs roughly 300–500 GB of free disk with `ARG_METHOD=relate`. With
+`ARG_METHOD=singer` it needs far more than that unless the windows are pruned: see
+**Disk space with SINGER** below. Alignment takes about a day at 30x
 on 8 threads. Building the genealogies is the slowest step: with Relate, plan on hours per
 large chromosome; with SINGER, days. Use a cloud machine with many cores for the full 1–22 run.
 

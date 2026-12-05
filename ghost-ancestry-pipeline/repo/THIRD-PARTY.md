@@ -45,7 +45,8 @@ None of this is stored in the repository; the skills fetch it into
 `repo/data/`. Each source has its own terms — check them for any use beyond
 your own research:
 
-- 1000 Genomes Project phased panel and sample table
+- 1000 Genomes Project phased panel and sample table (EMBL-EBI, with the
+  NCBI mirror and the public AWS bucket `s3://1000genomes` as fallbacks)
 - Ensembl ancestral alleles (GRCh38)
 - GRCh38 reference genome (1000 Genomes analysis set)
 - Recombination maps distributed with Beagle
