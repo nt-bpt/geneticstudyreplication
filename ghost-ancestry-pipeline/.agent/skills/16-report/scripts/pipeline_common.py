@@ -145,9 +145,11 @@ DEFAULTS = {
     # one file's worth of use, which is to prove that tskit accepts SINGER's
     # output. To convert every sample anyway, set the full template in
     # repo/config.env with -start 0 -end {last_sample}.
+    # convert_to_tskit loops over range(start, end), so -end is EXCLUSIVE:
+    # -start 99 -end 99 converts nothing at all.
     "SINGER_CONVERT_TEMPLATE": "{singer_dir}/convert_to_tskit -input {out_prefix} "
                                "-output {out_prefix} -start {last_sample} "
-                               "-end {last_sample} -step 1",
+                               "-end {n_samples} -step 1",
     # TRACE
     "TRACE_SOFTWARE_RECORD": "21541833", "TRACE_PIPELINE_RECORD": "20213447",
     "TRACE_DATA_RECORD": "19685110",
@@ -947,6 +949,13 @@ def work(cfg, *parts):
     p = cfg.dir("WORK_DIR").joinpath(*parts)
     p.parent.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def human_bytes(n):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1000 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit in ("B", "KB") else f"{n:.1f} {unit}"
+        n /= 1000.0
 
 
 def merge_picks(cfg):

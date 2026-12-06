@@ -106,7 +106,11 @@ def _run_window(step, w, singer_dir, picks):
     except pc.StepError as e:
         return w, f"{e} (window log: {pc.rel(log)})"
     if not pick_trees(wdir, "last"):
-        return w, f"no .trees file written in {pc.rel(wdir)} (window log: {pc.rel(log)})"
+        return w, (f"the conversion wrote no .trees file in {pc.rel(wdir)}. convert_to_tskit "
+                   "loops over range(start, end), so SINGER_CONVERT_TEMPLATE's -end must be "
+                   "one PAST the last sample wanted: -start 99 -end 100 converts sample 99, "
+                   "while -end 99 converts nothing. "
+                   f"(window log: {pc.rel(log)})")
     done.write_text("ok\n")
     # Keep only what merging needs. A whole genome at 100 posterior samples
     # writes well over a terabyte otherwise, and nothing reads the rest.
@@ -384,11 +388,15 @@ def work_singer(step, per):
                     pc.write_pruned_record(cfg, picks)
                 if err:
                     errors.append(f"{w['chrom']}:{w['start']}-{w['end']}: {err}")
+                    # log it now. Collecting failures and only reporting the
+                    # first one when the whole run ends leaves a long run with
+                    # a failure count and no way to see what went wrong.
+                    step.log(f"FAILED {errors[-1]}")
                 else:
                     ok += 1
                 step.progress(
                     f"{finished}/{len(all_w)} SINGER windows processed, {len(errors)} failed"
-                    + (f", {freed / 1e9:.0f} GB of unused posterior samples deleted"
+                    + (f", {pc.human_bytes(freed)} of unused posterior samples deleted"
                        if freed else ""))
                 if ok == 0 and len(errors) >= give_up and not stopped:
                     stopped = True
@@ -416,7 +424,7 @@ def work_singer(step, per):
     step.metrics.update({"merge_samples": picks, "windows_merged": len(all_w),
                          "pruned_bytes": freed})
     if freed:
-        step.warn(f"SINGER_PRUNE_WINDOWS is on, so {freed / 1e9:.0f} GB of posterior samples "
+        step.warn(f"SINGER_PRUNE_WINDOWS is on, so {pc.human_bytes(freed)} of posterior samples "
                   f"that merging does not use was deleted as each window finished. The samples "
                   f"kept are {picks}; see work/arg/{pc.PRUNE_RECORD}.")
 
