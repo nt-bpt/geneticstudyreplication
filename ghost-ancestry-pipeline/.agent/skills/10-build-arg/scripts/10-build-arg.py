@@ -15,6 +15,7 @@ import os
 import re
 import sys
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -55,6 +56,28 @@ def pick_trees(wdir, which):
 
 
 def run_window(step, w, singer_dir, picks):
+    """Never raises. An error here must come back as a value.
+
+    An exception escaping into the main loop aborts it, and the executor's own
+    shutdown then keeps every queued window running to the end with nothing
+    reporting progress -- hours of work that looks like a hang. A window that
+    cannot even be created (an unreadable folder, a symlink the process cannot
+    follow, a full disk) is an error about that window, not a reason to stop
+    accounting for the rest.
+    """
+    try:
+        return _run_window(step, w, singer_dir, picks)
+    except pc.StepError as e:
+        return w, str(e)
+    except Exception as e:
+        step.log(f"{w['chrom']}:{w['start']} failed unexpectedly\n{traceback.format_exc()}")
+        return w, (f"{type(e).__name__}: {e}. This is an error reaching or writing the window "
+                   f"folder rather than a SINGER failure -- check that "
+                   f"work/arg/{w['chrom']} is readable and writable by this process, that any "
+                   f"symlink in the path can be followed, and that the disk is not full.")
+
+
+def _run_window(step, w, singer_dir, picks):
     cfg = step.cfg
     wdir = pc.work(cfg, "arg", w["chrom"], f"w{w['start']}", "x").parent
     done = wdir / "DONE"
@@ -349,26 +372,35 @@ def work_singer(step, per):
     give_up = max(4, 2 * jobs)  # all of the first N windows failed -> the setup is wrong
     with ThreadPoolExecutor(max_workers=jobs) as ex:
         futs = [ex.submit(run_window, step, w, str(singer_dir), picks) for w in all_w]
-        for f in as_completed(futs):
-            if f.cancelled():
-                continue
-            w, err = f.result()
-            finished += 1
-            freed += w.get("freed_bytes", 0)
-            if w.get("pruned") and not pruned_recorded:
-                pruned_recorded = True
-                pc.write_pruned_record(cfg, picks)
-            if err:
-                errors.append(f"{w['chrom']}:{w['start']}-{w['end']}: {err}")
-            else:
-                ok += 1
-            step.progress(f"{finished}/{len(all_w)} SINGER windows processed, {len(errors)} failed"
-                          + (f", {freed / 1e9:.0f} GB of unused posterior samples deleted"
-                             if freed else ""))
-            if ok == 0 and len(errors) >= give_up and not stopped:
-                stopped = True
-                for other in futs:
-                    other.cancel()
+        try:
+            for f in as_completed(futs):
+                if f.cancelled():
+                    continue
+                w, err = f.result()
+                finished += 1
+                freed += w.get("freed_bytes", 0)
+                if w.get("pruned") and not pruned_recorded:
+                    pruned_recorded = True
+                    pc.write_pruned_record(cfg, picks)
+                if err:
+                    errors.append(f"{w['chrom']}:{w['start']}-{w['end']}: {err}")
+                else:
+                    ok += 1
+                step.progress(
+                    f"{finished}/{len(all_w)} SINGER windows processed, {len(errors)} failed"
+                    + (f", {freed / 1e9:.0f} GB of unused posterior samples deleted"
+                       if freed else ""))
+                if ok == 0 and len(errors) >= give_up and not stopped:
+                    stopped = True
+                    for other in futs:
+                        other.cancel()
+        finally:
+            # Leaving this loop any other way -- an exception the wrapper did not
+            # catch, a KeyboardInterrupt -- must not leave the executor quietly
+            # draining thousands of queued windows with nothing reporting it.
+            for other in futs:
+                other.cancel()
+
     if errors:
         step.metrics.update({"failed_windows": len(errors), "succeeded_windows": ok})
         what = (f"the first {len(errors)} windows all failed, so the rest were not started"

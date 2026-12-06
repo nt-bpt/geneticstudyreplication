@@ -566,11 +566,30 @@ def _pid_alive(pid):
     return True
 
 
+def _disk_progress(name):
+    """What is finished according to the files themselves, not the log.
+
+    A progress line can go missing for reasons that have nothing to do with the
+    work: the log was replaced after the worker opened it, so its writes go to
+    an unlinked inode; the folder was remapped; a container was restarted. The
+    markers on disk cannot lie in that way, so the long skills report them.
+    """
+    marker = {"10-build-arg": ("arg", "*/w*/DONE", "windows")}.get(name)
+    if not marker:
+        return None
+    sub, pattern, unit = marker
+    try:
+        n = sum(1 for _ in (Config().path("WORK_DIR") / sub).glob(pattern))
+    except Exception:
+        return None
+    return f"{n:,} {unit} finished, counted on disk" if n else None
+
+
 def _last_progress(name):
     try:
         lines = (LOGS / f"{name}.log").read_text(errors="replace").splitlines()
     except Exception:
-        return "none yet"
+        lines = []
     start = 0
     for i, l in enumerate(lines):
         if f"===== {name} start" in l:
@@ -578,7 +597,9 @@ def _last_progress(name):
     for l in reversed(lines[start:]):
         if "PROGRESS:" in l:
             return l.split("PROGRESS:", 1)[1].strip()
-    return "none yet"
+    # nothing in the log: say what the files say, and that the log is silent
+    disk = _disk_progress(name)
+    return f"nothing logged since the worker started, but {disk}" if disk else "none yet"
 
 
 def _controller(name, script):
