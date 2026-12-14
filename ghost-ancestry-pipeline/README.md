@@ -1,3 +1,6 @@
+# This pipeline is a work in progress, DO NOT USE IT YET!! Testing has located multiple bugs I am still working through
+
+
 # Ghost-ancestry pipeline: ADK skills for a small agent model
 
 Runs the approach of Zhang et al., *Science* 2026 (doi:10.1126/science.aef8874) on one
