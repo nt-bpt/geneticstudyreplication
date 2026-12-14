@@ -86,7 +86,7 @@ The agent's working directory holds two folders: `.agent/skills/` (the skills) a
 │       ├── SKILL.md            frontmatter `name: NN-name` (matches the folder)
 │       └── scripts/
 │           ├── NN-name.py        the skill's script
-│           └── pipeline_common.py  shared library (identical copy in every skill)
+│           └── pipeline_common.py  loader that imports repo/lib/pipeline_common.py
 └── repo/
     ├── config.env            your settings (copy of config.env.example)
     ├── config.env.example
@@ -96,7 +96,7 @@ The agent's working directory holds two folders: `.agent/skills/` (the skills) a
     ├── testdata/             simulated test data with known truth, and a checker
     ├── README.md
     ├── build_skills.py       regenerates .agent/skills from lib/ (maintenance only)
-    ├── lib/                  master copy of pipeline_common.py
+    ├── lib/                  pipeline_common.py -- the ONLY copy of the library
     └── results/ logs/ work/ data/ tools/ .skill_runtime/   created by the skills
 ```
 
@@ -167,6 +167,66 @@ it on one chromosome before committing the disk:
 ```
 ls -l work/arg/chr22/merged/
 ```
+
+## The two changes skill 10 makes to SINGER's merge script
+
+Skill 10 never edits your SINGER install. It reads `merge_ARG.py` out of the release
+folder, applies the two changes below, and writes the result to
+`work/arg/merge_ARG_patched.py`, which is what actually runs. SINGER is MIT licensed,
+so this is permitted; see THIRD-PARTY.md.
+
+**1. Indexing before building a tree sequence.** `read_long_ARG()` calls
+`tables.tree_sequence()` without indexing the tables or computing mutation parents, so
+current tskit rejects the result with *"A mutation's parent is not consistent with the
+topology of the tree"*. Two lines — `tables.build_index()` and
+`tables.compute_mutation_parents()` — are inserted before that call. SINGER's own
+`sort_nodes_by_time()` already does exactly this later in the same file; the earlier
+call site was missed.
+
+**2. The node-time assertion is removed.** This one needs explaining, because deleting
+an assertion to make an error go away is normally the wrong move.
+
+`read_long_ARG()` walks each window's node times and asserts they never step backwards:
+
+```python
+assert t >= min_time
+t = max(min_time + 1e-7, t)
+min_time = t
+```
+
+`min_time` is not the previous node's time. It is advanced by **at least 1e-7 for every
+node**, needed or not. So when three or more node times fall within 1e-7 of each other —
+a cluster of near-contemporaneous ancestors, which is ordinary in a large sample —
+`min_time` runs ahead of the real data, and the assertion then compares untouched,
+correctly sorted values against a number the script inflated itself.
+
+This was confirmed on real output, not inferred. A window that failed the assertion at
+`chr1:108000000` for posterior sample 99 had **zero** inversions in its raw data
+(`np.diff` over the non-zero times). The gap the assertion tripped on was 7.3e-8
+generations against a node age of 155,436 — a relative difference of 5e-13, the
+sixteenth significant digit of a float64. The failure was reproduced from scratch with
+three synthetic times 2.7e-8 apart.
+
+Removing the assertion is safe because the very next line already performs the repair,
+and because `convert_to_tskit` — SINGER's own other tool, reading the same files — has
+no such assertion and clamps unconditionally. Every window in a run has already passed
+through that tool. So the patched merger does what SINGER's converter does.
+
+What is **not** done, and should not be: sorting a window's node times before appending
+them. The *i*-th line of `singer_nodes_N.txt` **is** node *i*, and the branches file
+references nodes by that index. Sorting the times alone reassigns ages to different
+nodes and breaks the age relationship of every edge touching them — output that loads
+cleanly and is wrong. A global re-sort with correct edge remapping already happens in
+`sort_nodes_by_time()`.
+
+**The corrections are counted, not hidden.** The patched script prints
+`CLAMPED <n> node time(s); largest correction <x> generations`, and skill 10 reads that
+back into its result as `node_times_clamped` and `largest_clamp_generations`, with a
+warning either way. **If any correction exceeds one generation the warning says so
+explicitly and tells you to check that window's nodes file**, because a correction that
+large is not floating-point noise — it would mean the node ages in that window are
+genuinely wrong, and clamping would be inventing an age rather than repairing a rounding
+artifact. In that case re-sample the window instead of accepting the result.
 
 ## How the scripts work under ADK
 

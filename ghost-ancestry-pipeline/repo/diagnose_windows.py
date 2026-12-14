@@ -44,6 +44,57 @@ SIGNS = [
 ]
 
 
+# SINGER's own parsers (convert_to_tskit) expect these column counts, one row
+# per line, via np.loadtxt -- which fails outright on a ragged final line.
+# A file truncated by a crash or by a filesystem heal is exactly that shape.
+KEPT_SHAPE = {"nodes": 1, "branches": 4, "muts": 4}
+
+
+def check_file(path, cols, deep):
+    """(ok, reason). Cheap by default: the tail is where truncation shows."""
+    try:
+        size = path.stat().st_size
+    except OSError as e:
+        return False, f"{path.name}: {e.strerror or e}"
+    if size == 0:
+        return False, f"{path.name}: empty"
+    if deep:
+        import numpy as np
+        try:
+            a = np.loadtxt(path, ndmin=2 if cols > 1 else 1)
+        except Exception as e:
+            return False, f"{path.name}: will not parse ({type(e).__name__}: {e})"
+        if cols > 1 and (a.ndim != 2 or a.shape[1] != cols):
+            return False, f"{path.name}: {cols} columns expected, shape {a.shape}"
+        if not np.isfinite(a).all():
+            return False, f"{path.name}: contains non-finite values"
+        return True, ""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(max(0, size - 8192))
+            tail = fh.read()
+    except OSError as e:
+        return False, f"{path.name}: {e.strerror or e}"
+    if not tail.endswith(b"\n"):
+        return False, f"{path.name}: does not end in a newline, so the last line is cut short"
+    last = tail.strip().split(b"\n")[-1]
+    if len(last.split()) != cols:
+        return False, (f"{path.name}: last line has {len(last.split())} fields, "
+                       f"{cols} expected -- truncated")
+    return True, ""
+
+
+def verify_window(wdir, picks, deep):
+    """Every file merging will read from a finished window, checked."""
+    bad = []
+    for i in picks:
+        for kind, cols in KEPT_SHAPE.items():
+            ok, why = check_file(wdir / f"singer_{kind}_{i}.txt", cols, deep)
+            if not ok:
+                bad.append(why)
+    return bad
+
+
 def classify(wdir, fresh_seconds):
     if (wdir / "DONE").exists():
         return "finished"
@@ -72,6 +123,15 @@ def main():
     ap.add_argument("--show", type=int, default=3, help="how many stuck windows to print in full")
     ap.add_argument("--fresh-minutes", type=float, default=15,
                     help="a window touched this recently counts as still running")
+    ap.add_argument("--verify", action="store_true",
+                    help="also check every finished window's merge files for damage, which is "
+                         "worth doing after a crash or a filesystem heal")
+    ap.add_argument("--deep", action="store_true",
+                    help="with --verify, parse each file fully instead of checking its tail "
+                         "(much slower, catches damage anywhere in the file)")
+    ap.add_argument("--reset-damaged", action="store_true",
+                    help="with --verify, delete the DONE marker of each damaged window so "
+                         "skill 10 samples it again. Irreversible: those windows are redone.")
     a = ap.parse_args()
 
     cfg = pc.Config()
@@ -90,13 +150,21 @@ def main():
     if not argdir.is_dir():
         sys.exit(f"{pc.rel(argdir)} does not exist; skill 10 has not run with SINGER yet.")
 
-    groups, stuck = Counter(), []
+    picks = pc.merge_picks(cfg)
+    rec = pc.pruned_record(cfg)
+    if rec and rec.get("kept"):
+        picks = [i for i in picks if i in rec["kept"]] or rec["kept"]
+    groups, stuck, damaged = Counter(), [], []
     for cdir in sorted(d for d in argdir.iterdir() if d.is_dir()):
         for wdir in cdir.glob("w*"):
             if not wdir.is_dir():
                 continue
             state = classify(wdir, a.fresh_minutes * 60)
             groups[state] += 1
+            if state == "finished" and a.verify:
+                bad = verify_window(wdir, picks, a.deep)
+                if bad:
+                    damaged.append((wdir, bad))
             if state in ("not sampled", "not converted"):
                 try:
                     mtime = (wdir / "singer.log").stat().st_mtime
@@ -107,9 +175,29 @@ def main():
     print("== windows by state")
     for k in ("finished", "running", "not converted", "not sampled"):
         print(f"  {k:>14}: {groups.get(k, 0):,}")
+    if a.verify:
+        n = groups.get("finished", 0)
+        print(f"\n== merge files of {n:,} finished windows, samples {picks}"
+              f"{' (full parse)' if a.deep else ' (tail check)'}")
+        if not damaged:
+            print("  every file present, non-empty and not truncated")
+        else:
+            print(f"  {len(damaged):,} window(s) damaged:")
+            for wdir, bad in damaged[:10]:
+                print(f"    {pc.rel(wdir)}: {bad[0]}" + (f" (+{len(bad)-1} more)" if len(bad) > 1 else ""))
+            if len(damaged) > 10:
+                print(f"    ... and {len(damaged) - 10:,} more")
+            if a.reset_damaged:
+                for wdir, _ in damaged:
+                    (wdir / "DONE").unlink(missing_ok=True)
+                print(f"  deleted the DONE marker of {len(damaged):,} window(s); "
+                      "skill 10 will sample them again")
+            else:
+                print("  re-run with --reset-damaged to have skill 10 redo them")
+
     if not stuck:
         print("\nNothing is stuck: every window is finished or still running.")
-        return 0
+        return 1 if damaged else 0
 
     print(f"\n== error patterns across {len(stuck):,} stuck windows")
     found, unknown = Counter(), 0

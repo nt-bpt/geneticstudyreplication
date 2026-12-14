@@ -474,6 +474,36 @@ def work_singer(step, per):
                          "trees": str(trees), "sample": s_i})
         analysed += sum(w["end"] - w["start"] for w in ws)
 
+    # SINGER's merge script can clamp a node time whose value sits within its own
+    # 1e-7 spacing of the previous one. Tiny corrections are numerical noise; a
+    # large one would mean the window's node ages are genuinely wrong, so the
+    # worst one is reported rather than left in a log nobody reads.
+    worst, n_clamped = 0.0, 0
+    for chrom in sorted({r["chrom"] for r in rows}):
+        f = pc.work(cfg, "arg", chrom, "merged", "merge.log")
+        if not f.exists():
+            continue
+        for line in f.read_text(errors="replace").splitlines():
+            if line.startswith("CLAMPED "):
+                parts = line.split()
+                try:
+                    n_clamped += int(parts[1])
+                    worst = max(worst, float(parts[-2]))
+                except (ValueError, IndexError):
+                    pass
+    if n_clamped:
+        step.metrics.update({"node_times_clamped": n_clamped,
+                             "largest_clamp_generations": worst})
+        msg = (f"merging nudged {n_clamped} node time(s) forward, the largest by "
+               f"{worst:.4g} generations, because SINGER's merge script requires at least "
+               "1e-7 between node times and some were closer than that.")
+        if worst > 1.0:
+            step.warn(msg + " A correction above one generation is NOT numerical noise -- "
+                            "check that window's nodes file before trusting the result.")
+        else:
+            step.warn(msg + " Corrections this small are floating-point noise and do not "
+                            "affect coalescence times.")
+
     idx = pc.write_tsv(pc.work(cfg, "arg", "trees_index.tsv"), rows,
                        ["chrom", "start", "end", "n_sites", "trees", "sample"])
     step.metrics["analysed_bp"] = analysed

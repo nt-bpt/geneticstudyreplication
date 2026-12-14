@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import bisect
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -1250,10 +1251,32 @@ def patched_merge_script(step, singer_dir):
                   "for example tools/SINGER/releases/singer-0.1.9-beta-linux-x86_64.")
     text = src.read_text(errors="replace")
     dest = work(step.cfg, "arg", "merge_ARG_patched.py")
+
+    # SINGER's merge script asserts that a window's node times never step
+    # backwards, but it compares the raw data against a min_time it has itself
+    # advanced by 1e-7 per node. Three or more node times within 1e-7 of each
+    # other therefore trip the assertion on data that is correctly sorted --
+    # verified on SINGER 0.1.9 output where the raw times had no inversions at
+    # all. convert_to_tskit reads the same files, has no such assertion, and
+    # simply clamps, which is exactly what the line below the assertion already
+    # does. So the assertion goes, and the clamps are counted and reported
+    # rather than left silent: a large correction would mean real trouble.
+    guard = "                assert t >= min_time \n"
+    if guard in text:
+        text = text.replace(guard, "                if t < min_time:\n"
+                                   "                    _CLAMPED.append(min_time - t)\n", 1)
+        text = text.replace("def read_long_ARG", "_CLAMPED = []\n\n\ndef read_long_ARG", 1)
+        step.log("removed merge_ARG.py's node-time assertion; corrections will be reported")
+    else:
+        step.log(f"no node-time assertion found in {src}; leaving that alone")
+
     needle = "    tables.sort()\n    ts = tables.tree_sequence()"
     if needle in text:
         fixed = text.replace(needle, "    tables.sort()\n    tables.build_index()\n"
                                      "    tables.compute_mutation_parents()\n"
+                                     "    if _CLAMPED:\n"
+                                     "        print(f'CLAMPED {len(_CLAMPED)} node time(s); "
+                                     "largest correction {max(_CLAMPED):.4g} generations')\n"
                                      "    ts = tables.tree_sequence()", 1)
         step.log(f"using a corrected copy of {src} (added build_index and "
                  f"compute_mutation_parents): {rel(dest)}")
@@ -1379,7 +1402,6 @@ def run_trace(step, t, tag, min_bp, min_cm):
     # --window-size; one row per chromosome (Relate) uses the marginal trees.
     n_per = {c: len(v) for c, v in by_chrom.items()}
     posterior = max(n_per.values()) > 1
-    step.metrics["tree_sequences_per_chromosome"] = n_per
 
     # 1. extract observations: one npz per tree sequence
     npz, chroms, maps = {}, [], {}
@@ -1412,6 +1434,10 @@ def run_trace(step, t, tag, min_bp, min_cm):
             npz[chrom] = files[0]
         chroms.append(chrom)
         maps[chrom] = write_hapmap_map(cfg, chrom, base / chrom / "genetic_map.txt")
+        # recorded as each chromosome is extracted, not up front: this metric
+        # was read as proof that the work had been done when it only showed
+        # what the index listed
+        step.metrics["tree_sequences_per_chromosome"] = {c: n_per[c] for c in chroms}
 
     # 2. infer posteriors, once per haplotype across all chromosomes together
     segs, per_chrom = [], {}
@@ -1433,7 +1459,12 @@ def run_trace(step, t, tag, min_bp, min_cm):
                 step.fail(f"trace-infer did not write {missing} (log: {rel(log)})")
 
         # 3. summarise into segments
-        sm = base / f"hap{hap_index}_segments"
+        # The filename must depend on the chromosome set. Keyed only by
+        # haplotype, a summary left by an earlier run over fewer chromosomes
+        # satisfies the guard below and is silently reused, so the run reports
+        # segments for those chromosomes alone.
+        key = hashlib.sha1(",".join(chroms).encode()).hexdigest()[:8]
+        sm = base / f"hap{hap_index}_segments_{key}"
         summary = Path(str(sm) + ".summary.txt")
         if not nonempty(summary):
             step.run([summarize, "-f", ",".join(str(x) for x in xss),

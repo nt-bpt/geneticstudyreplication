@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate every SKILL.md (ADK format) and copy pipeline_common.py into each skill's scripts/ folder.
+"""Generate every SKILL.md (ADK format) and place the library loader in each skill's scripts/ folder.
 Run from the project folder: python3 build_skills.py"""
 import re
 import shutil
@@ -7,6 +7,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent          # repo/
 LIB = HERE / "lib" / "pipeline_common.py"
+LOADER = HERE / "lib" / "loader_template.py"
 SKILLS = None  # defined below
 SKILLS_ROOT = HERE.parent / ".agent" / "skills"  # <working dir>/.agent/skills
 
@@ -218,7 +219,13 @@ def main():
         (d / "scripts").mkdir(parents=True, exist_ok=True)
         nxt = SKILLS[i + 1]["name"] if i + 1 < len(SKILLS) else None
         (d / "SKILL.md").write_text(skill_md(s, nxt))
-        shutil.copy2(LIB, d / "scripts" / "pipeline_common.py")
+        # The library is NOT copied: one copy lives in repo/lib and each skill
+        # gets a loader that finds it. Copies drift, and a skill running a stale
+        # one against fresh results is a bug no version string catches.
+        shutil.copy2(LOADER, d / "scripts" / "pipeline_common.py")
+        stale = d / "scripts" / "pipeline_common_impl.py"
+        if stale.exists() and stale.stat().st_size > 50_000:
+            stale.unlink()          # an old full copy left by a previous build
         script = d / "scripts" / f"{n}.py"
         if not script.exists():
             raise SystemExit(f"missing script {script}")
