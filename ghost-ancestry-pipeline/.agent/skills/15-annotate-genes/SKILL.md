@@ -1,6 +1,6 @@
 ---
 name: 15-annotate-genes
-description: list genes inside the archaic segments and compare with the published tracts
+description: list genes inside the archaic segments and test them against the published ghost regions
 ---
 
 #  15-annotate-genes Skill

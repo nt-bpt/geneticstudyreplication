@@ -152,7 +152,7 @@ SKILLS = [
          outputs=["results/14-super-archaic.json", "work/labels/super_archaic_candidates.tsv"],
          fixes=["TRACE errors: same fixes as 11-run-trace."]),
     dict(name="15-annotate-genes", bg=True,
-         desc="list genes inside the archaic segments and compare with the published tracts",
+         desc="list genes inside the archaic segments and test them against the published ghost regions",
          what="List the genes inside the user's archaic segments, flag genes named in the paper, and compare ghost segments with the published tracts.",
          time="This skill finishes in a few minutes.",
          outputs=["results/15-annotate-genes.json (`metrics.paper_genes_in_user_segments`)",
@@ -165,7 +165,41 @@ SKILLS = [
          outputs=["results/report.md, also returned in full as `report` in the tool result", "results/16-report.json"],
          fixes=["13-label-segments has not run: run the skills in order up to 13 first."],
          notes=["After this skill, give the user the text in `report` from the tool result. Do not add claims that are not in it."]),
+    dict(name="17-compare-population", bg=True,
+         desc="run TRACE over panel genomes of one population for comparison (optional)",
+         what="Run TRACE over the panel genomes of one 1000 Genomes population, so the user's "
+              "archaic total can be compared with people of known ancestry.",
+         time="This skill can take many hours. It reuses the TRACE extraction from 11-run-trace, "
+              "so only the per-haplotype inference runs, but that scales with the number of "
+              "genomes: 20 genomes is 40 haplotypes against the user's 2.",
+         outputs=["work/compare/<POP>_totals.tsv", "results/17-compare-population.json"],
+         fixes=["COMPARE_POPULATION is not set: the skill returns SKIPPED and nothing is run. "
+                "Set it in repo/config.env to a population code such as GBR.",
+                "no <POP> genomes in this cohort: the population must be one of COHORT_POPS, "
+                "because only those genomes are in the ARG.",
+                "11-run-trace has not run: run the skills in order up to 11 first."],
+         notes=["This compares TOTAL archaic sequence, not the per-label breakdown: "
+                "13-label-segments is not rerun for the comparison genomes.",
+                "A single genome's total is noisy. Report the median and range of the "
+                "comparison group, not just whether the user is above or below it."]),
 ]
+
+
+def check_frontmatter(s):
+    """A description must survive YAML parsing as a plain scalar.
+
+    ": " in an unquoted value makes YAML read it as a nested mapping and the
+    whole file fails to parse -- the ADK reports it as
+    "mapping values are not allowed in this context" and the agent will not
+    start. Easier to refuse here than to debug there.
+    """
+    d = s["desc"]
+    if ": " in d or d.strip().startswith(("'", '"', "[", "{", "*", "&", "|", ">")):
+        raise SystemExit(
+            f'{s["name"]}: description cannot contain ": " or start with a YAML '
+            f'special character, or the frontmatter will not parse.\n  got: {d}')
+    if "\n" in d or len(d) > 180:
+        raise SystemExit(f'{s["name"]}: description must be one line under 180 chars')
 
 
 def skill_md(s, nxt):
@@ -216,6 +250,7 @@ def main():
         if not 0 < len(s["desc"]) <= 1024:
             raise SystemExit(f"description of {n} must be 1-1024 characters")
         d = SKILLS_ROOT / n
+        check_frontmatter(s)
         (d / "scripts").mkdir(parents=True, exist_ok=True)
         nxt = SKILLS[i + 1]["name"] if i + 1 < len(SKILLS) else None
         (d / "SKILL.md").write_text(skill_md(s, nxt))

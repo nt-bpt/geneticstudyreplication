@@ -1,6 +1,3 @@
-# This pipeline is a work in progress, DO NOT USE IT YET!! Testing has located multiple bugs I am still working through
-
-
 # Ghost-ancestry pipeline: ADK skills for a small agent model
 
 Runs the approach of Zhang et al., *Science* 2026 (doi:10.1126/science.aef8874) on one
@@ -230,6 +227,79 @@ explicitly and tells you to check that window's nodes file**, because a correcti
 large is not floating-point noise — it would mean the node ages in that window are
 genuinely wrong, and clamping would be inventing an age rather than repairing a rounding
 artifact. In that case re-sample the window instead of accepting the result.
+
+## Putting the result in context
+
+An archaic percentage from this pipeline **cannot be compared with published figures.**
+Papers reporting ~2% Neanderthal ancestry use different methods, no 50 kb length floor and
+different labelling rules, so they measure a different quantity. A low number here says
+more about the configuration than about ancestry.
+
+Two comparisons are built in, and they are the only interpretable ones:
+
+**Published ghost regions (15-annotate-genes).** The paper's Zenodo bundle ships ghost
+*peaks*, where ghost ancestry is enriched, and ghost *deserts*, where it is depleted. The
+skill scores both, in opposite directions: segments should be enriched in peaks and
+depleted in deserts. Each is compared against the overlap the same segments would produce
+at random positions inside the analysed spans, with an empirical p-value, because raw
+overlap means nothing on its own -- a region set covering 30% of the genome is hit 30% of
+the time by chance. `POPULATION_FOR_PEAKS` picks whose peaks to use; peaks are
+population-level, so a single genome can miss them by chance even when its segments are
+real.
+
+The skill scores **every label** against those peaks, not just Ghost, and this is the
+control that decides what the result means. Published ghost peaks are not random genome:
+archaic sequence of any origin survives better in some regions. If Ghost, Neanderthal and
+Denisovan segments are all enriched to the same degree, the enrichment shows where archaic
+ancestry is found and says nothing about a third lineage. Only a Ghost enrichment that
+stands clear of the other labels is evidence for super-archaic ancestry, and
+`ghost_enrichment_specific` records that judgement. The report prints the full per-label
+table either way.
+
+**A comparison group (17-compare-population, optional).** Set `COMPARE_POPULATION=GBR` and
+TRACE is run over that population's panel genomes through the identical pipeline, filters
+and posterior samples. If their median matches the user's total, the user's result is
+unremarkable; if the user sits far outside the range, that is a finding about the person
+rather than about the filters. The ARGs already contain those genomes, so nothing is
+re-sampled: TRACE's extraction is shared and only the per-haplotype inference runs. That
+still scales with the number of genomes, so 20 genomes is 40 haplotypes against the
+user's 2. It compares total archaic sequence, not the per-label breakdown.
+
+## Where this departs from the paper
+
+The defaults follow the paper's 1000 Genomes analysis (supplementary S4.1) wherever that
+costs nothing: `-Ne 2e4`, `-m 1.25e-8`, `-polar 0.99`, merging the last posterior samples,
+and requiring 30 derived sites to label a segment. Three differences remain, and they
+matter when comparing a result with the paper's own figures.
+
+**MCMC length.** The paper ran `-n 300 -thin 100`, which is 30,000 iterations per window.
+The default here is `-n 100 -thin 20`, 2,000 iterations -- **15 times less compute**. At
+these settings a whole genome takes around three weeks; at the paper's it would take most
+of a year. Shorter chains mean less well mixed posteriors and, in practice, fewer detected
+segments.
+
+**Posterior samples fed to TRACE.** The paper averaged 50. The default here is 20, because
+each one is a whole-chromosome ARG that has to be stored and is kept in every window's
+output. Raising `SINGER_MERGE_SAMPLES` improves the averaging and costs disk.
+
+**The accessibility mask.** The paper applied the 1000 Genomes strict mask and kept only
+marginal trees overlapping it by more than 99%. `TRACE_INCLUDE_REGIONS` is empty by
+default, so nothing is masked. The pipeline does not download the mask; set that option to
+a BED file to use one. Running unmasked admits segments in regions where genotypes are
+unreliable.
+
+A fourth difference is in the labelling rule. The paper classifies by counts of mutation
+types on the introgressed branch (its Rule Group 1: Ghost if P_ND00 > 0.8, Neanderthal if
+P_ND10 > 0.2 and N_ND10 > N_ND01). Skill 13 instead compares Neanderthal and Denisovan
+affinity against `LABEL_DELTA`. Both separate the sources, but the Ghost category is not
+defined the same way, so the per-label split here is not directly comparable to the
+paper's.
+
+**What the paper found, for comparison.** Figure S15 reports per-individual archaic
+ancestry from TRACE itself: in Europeans (GBR) roughly 1.6% in total, of which about 1.0%
+Neanderthal, 0.2-0.3% Denisovan and 0.5% Ghost. Those are the right numbers to compare a
+run against -- not the ~2% Neanderthal figures from other methods, which use different
+filters and have different recall.
 
 ## How the scripts work under ADK
 

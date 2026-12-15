@@ -86,7 +86,8 @@ def _run_window(step, w, singer_dir, picks):
     vcf_prefix = str(pc.work(cfg, "cohort", w["chrom"], "cohort"))
     out_prefix = str(wdir / "singer")
     vals = dict(singer_dir=singer_dir, ne=cfg.get("SINGER_NE"), mu=cfg.get("SINGER_MU"),
-                ratio=cfg.get("SINGER_RATIO"), vcf_prefix=vcf_prefix, out_prefix=out_prefix,
+                ratio=cfg.get("SINGER_RATIO"), polar=cfg.get("SINGER_POLAR"),
+                vcf_prefix=vcf_prefix, out_prefix=out_prefix,
                 start=w["start"], end=w["end"], n_samples=cfg.get("SINGER_N_SAMPLES"),
                 thin=cfg.get("SINGER_THIN"), last_sample=cfg.int("SINGER_N_SAMPLES") - 1,
                 chrom=w["chrom"])

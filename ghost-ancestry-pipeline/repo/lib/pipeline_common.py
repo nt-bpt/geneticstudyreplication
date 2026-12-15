@@ -121,7 +121,7 @@ DEFAULTS = {
                           "1kGP_high_coverage_Illumina.{chrom}.filtered.SNV_INDEL_SV_phased_panel.vcf.gz",
     "PANEL_SAMPLES_URL": "http://ftp.1000genomes.ebi.ac.uk/vol1/ftp/data_collections/"
                          "1000G_2504_high_coverage/20130606_g1k_3202_samples_ped_population.txt",
-    "COHORT_POPS": "GBR CHB ITU YRI LWK",
+    "COHORT_POPS": "GBR YRI",
     "GENETIC_MAP_URL": "https://bochet.gcc.biostat.washington.edu/beagle/genetic_maps/plink.GRCh38.map.zip",
     # phasing
     "JAVA": "java", "BEAGLE_JAR": "",
@@ -131,14 +131,15 @@ DEFAULTS = {
     "RELATE_DIR": "", "RELATE_MU": "1.25e-8", "RELATE_N": "30000", "RELATE_SEED": "1",
     "RELATE_MASK": "", "RELATE_POPSIZE": "1", "RELATE_POPSIZE_ITER": "5",
     # SINGER (ARG inference, ARG_METHOD=singer)
-    "SINGER_DIR": "", "SINGER_MERGE_SAMPLES": "4", "SINGER_TRACE_WINDOW_BP": "1000",
-    "SINGER_NE": "1e4", "SINGER_MU": "1.2e-8", "SINGER_RATIO": "1",
+    "SINGER_DIR": "", "SINGER_MERGE_SAMPLES": "20", "SINGER_TRACE_WINDOW_BP": "1000",
+    "SINGER_NE": "2e4", "SINGER_MU": "1.25e-8", "SINGER_RATIO": "1",
+    "SINGER_POLAR": "0.99",      # the paper's value; singer_master defaults to 0.5
     "SINGER_WINDOW_BP": "1000000", "SINGER_MIN_SITES": "100",
     "SINGER_N_SAMPLES": "100", "SINGER_THIN": "20", "SINGER_JOBS": "4",
     "SINGER_USE_SAMPLE": "last", "SINGER_PRUNE_WINDOWS": "1",
     "SINGER_CMD_TEMPLATE": "{singer_dir}/singer_master -Ne {ne} -m {mu} -ratio {ratio} "
                            "-vcf {vcf_prefix} -output {out_prefix} -start {start} -end {end} "
-                           "-n {n_samples} -thin {thin}",
+                           "-n {n_samples} -thin {thin} -polar {polar}",
     # Only the last posterior sample is converted. The per-window tree
     # sequences are never read again -- merging works from the nodes/branches/
     # muts text files and TRACE reads the merged whole-chromosome ARGs -- so
@@ -168,7 +169,10 @@ DEFAULTS = {
     "ANCESTRAL_URL": "https://ftp.ensembl.org/pub/release-112/fasta/ancestral_alleles/"
                      "homo_sapiens_ancestor_GRCh38.tar.gz",
     "ANCESTRAL_ALLOW_LOWCONF": "0",
-    "LABEL_DELTA": "0.15", "MIN_DERIVED_SITES": "5", "SUPER_MAX_AFFINITY": "0.25",
+    "LABEL_DELTA": "0.15", "MIN_DERIVED_SITES": "30",
+    # Rule Group 1 of supplementary S4.2. "affinity" restores the old
+    # difference-of-affinities rule, which mislabels segments matching both.
+    "LABEL_RULE": "paper", "MIN_ARCHAIC_SITES": "10", "SUPER_MAX_AFFINITY": "0.25",
     # annotation
     "GENCODE_URL": "https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_47/"
                    "gencode.v47.basic.annotation.gtf.gz",
@@ -968,12 +972,11 @@ def merge_picks(cfg):
     this in one place only.
     """
     n = cfg.int("SINGER_N_SAMPLES")
-    k = max(1, cfg.int("SINGER_MERGE_SAMPLES"))
-    if k <= 1:
-        return [n - 1]
-    lo = n // 2
-    span = max(1, n - 1 - lo)
-    return sorted({min(lo + round(i * span / (k - 1)), n - 1) for i in range(k)})
+    k = max(1, min(cfg.int("SINGER_MERGE_SAMPLES"), n))
+    # The last k, as the paper did: it averaged the 250th to 299th of 300
+    # posterior tree sequences. Late samples are the best mixed, and taking a
+    # contiguous run from the end matches the published analysis.
+    return list(range(n - k, n))
 
 
 # What SINGER writes per posterior sample, from Sampler.cpp: singer_nodes_7.txt,
@@ -1372,17 +1375,31 @@ def trace_include_regions(step, chrom):
     return p
 
 
-def run_trace(step, t, tag, min_bp, min_cm):
-    """Drive the three TRACE commands for the user's two haplotypes.
+def run_trace(step, t, tag, min_bp, min_cm, nodes=None):
+    """Drive the three TRACE commands for a set of haplotypes.
+
+    With `nodes` left out this runs the user's two haplotypes, as before. Pass a
+    list of node IDs to run any other haplotypes -- panel genomes, for a
+    comparison -- against the same ARGs.
+
+    The extraction stage does not depend on which haplotype is being asked
+    about, so passing `nodes` reuses whatever extraction the tag already holds
+    and only the per-haplotype inference runs. The per-haplotype filenames are
+    keyed by node ID in that case, so a comparison run cannot overwrite the
+    user's own hap0/hap1 results sitting in the same folder.
 
     Returns (segments, per_chromosome_info). Each segment has chrom, start, end,
-    hap (0 or 1), length_bp, length_cM and mean_posterior.
+    hap (the index within `nodes`), length_bp, length_cM and mean_posterior.
     """
     cfg = step.cfg
-    nodes = metric("08-build-cohort", "user_hap_nodes") or []
-    if len(nodes) != 2:
-        step.fail("the user's haplotype node IDs are missing from 08-build-cohort results; "
-                  "rerun 08-build-cohort")
+    own = nodes is None
+    if own:
+        nodes = metric("08-build-cohort", "user_hap_nodes") or []
+        if len(nodes) != 2:
+            step.fail("the user's haplotype node IDs are missing from 08-build-cohort results; "
+                      "rerun 08-build-cohort")
+    elif not nodes:
+        step.fail("run_trace was given an empty list of haplotype nodes")
     extract, infer, summarize = (trace_exe(step, n) for n in
                                  ("trace-extract", "trace-infer", "trace-summarize"))
     base = work(cfg, "trace", tag, "x").parent
@@ -1442,10 +1459,10 @@ def run_trace(step, t, tag, min_bp, min_cm):
     # 2. infer posteriors, once per haplotype across all chromosomes together
     segs, per_chrom = [], {}
     for hap_index, node in enumerate(nodes):
-        prefix = base / f"hap{hap_index}"
+        prefix = base / (f"hap{hap_index}" if own else f"n{node}")
         xss = [Path(f"{prefix}.{c}.xss.npz") for c in chroms]
         if not all(nonempty(x) for x in xss):
-            step.progress(f"TRACE t={t}: inferring haplotype {hap_index + 1} of 2 "
+            step.progress(f"TRACE t={t}: inferring haplotype {hap_index + 1} of {len(nodes)} "
                           f"({len(chroms)} chromosome(s))")
             step.run([infer, "-i", node,
                       "--data-files" if posterior else "--npz-files",
@@ -1464,7 +1481,7 @@ def run_trace(step, t, tag, min_bp, min_cm):
         # satisfies the guard below and is silently reused, so the run reports
         # segments for those chromosomes alone.
         key = hashlib.sha1(",".join(chroms).encode()).hexdigest()[:8]
-        sm = base / f"hap{hap_index}_segments_{key}"
+        sm = base / ((f"hap{hap_index}" if own else f"n{node}") + f"_segments_{key}")
         summary = Path(str(sm) + ".summary.txt")
         if not nonempty(summary):
             step.run([summarize, "-f", ",".join(str(x) for x in xss),
@@ -1577,3 +1594,79 @@ class ChromAlleles:
         return {"n_derived": n_derived, "affinity": aff,
                 "nea_affinity": max(nea) if nea else None,
                 "den_affinity": max(dee) if dee else None}
+
+    def nd_counts(self, start, end, hap):
+        """The paper's mutation categories for one segment (supplementary S4.2).
+
+        Each derived allele the user carries is put in one of four classes by
+        what the sequenced archaics have at that site:
+
+            ND10  derived in at least one Neanderthal, ancestral in the Denisovan
+            ND01  ancestral in all Neanderthals, derived in the Denisovan
+            ND11  derived in at least one Neanderthal AND in the Denisovan
+            ND00  ancestral in all of them
+
+        A site counts only where at least one Neanderthal and the Denisovan were
+        actually sequenced, so missing archaic data cannot masquerade as ND00 --
+        which would otherwise inflate the Ghost class, the very thing this is
+        meant to measure.
+
+        The paper derives these from mutations mapped onto the introgressed
+        branch using mutation ages from the ARG. This uses every derived allele
+        in the segment instead, so the proportions approximate theirs rather
+        than reproducing them.
+        """
+        hap = int(hap) if str(hap) in ("0", "1") else 0
+        i0, i1 = bisect.bisect_left(self.pos, start), bisect.bisect_right(self.pos, end)
+        names = self.arch_names
+        nea_j = [j for j, n in enumerate(names) if n.startswith("NEA")]
+        den_j = [j for j, n in enumerate(names) if n.startswith("DEN")]
+        c = {"ND10": 0, "ND01": 0, "ND11": 0, "ND00": 0}
+        usable = 0
+        for i in range(i0, i1):
+            pos = self.pos[i]
+            anc = self.anc.get(pos, ".")
+            if anc == "." or (anc.islower() and not self.allow_low):
+                continue
+            b = self.h[hap][i]
+            if b.upper() == anc.upper():
+                continue
+            vals = self.arch.get(pos, ["."] * len(names))
+            nea_seen = [vals[j] for j in nea_j if vals[j] != "."]
+            den_seen = [vals[j] for j in den_j if vals[j] != "."]
+            if not nea_seen or not den_seen:
+                continue                      # not sequenced in both: no evidence
+            usable += 1
+            n_der = any(b in v for v in nea_seen)
+            d_der = any(b in v for v in den_seen)
+            c["ND11" if (n_der and d_der) else
+              "ND10" if n_der else
+              "ND01" if d_der else "ND00"] += 1
+        three = c["ND01"] + c["ND10"] + c["ND00"]
+        four = three + c["ND11"]
+        c["n_archaic_sites"] = usable
+        c["P_ND10"] = c["ND10"] / three if three else None
+        c["P_ND01"] = c["ND01"] / three if three else None
+        c["P_ND00"] = c["ND00"] / four if four else None
+        return c
+
+
+def label_paper_rule(nd, min_archaic_sites):
+    """Rule Group 1 of supplementary S4.2, applied in the paper's own order.
+
+    Returns (label, why). Unlike the affinity-difference rule this replaces, a
+    segment matching BOTH archaic genomes strongly is not Ghost: Ghost requires
+    that the derived alleles match NEITHER.
+    """
+    if nd["n_archaic_sites"] < min_archaic_sites:
+        return "Unclassified", f"only {nd['n_archaic_sites']} sites sequenced in both archaics"
+    p10, p01, p00 = nd["P_ND10"], nd["P_ND01"], nd["P_ND00"]
+    if p10 is None or p00 is None:
+        return "Unclassified", "no usable archaic sites"
+    if p10 > 0.2 and nd["ND10"] > nd["ND01"]:
+        return "Neanderthal", f"P_ND10={p10:.2f}>0.2 and ND10>ND01"
+    if p01 > 0.2 and nd["ND10"] < nd["ND01"]:
+        return "Denisovan", f"P_ND01={p01:.2f}>0.2 and ND01>ND10"
+    if p00 > 0.8:
+        return "Ghost", f"P_ND00={p00:.2f}>0.8"
+    return "Unclassified", f"P_ND10={p10:.2f} P_ND01={p01:.2f} P_ND00={p00:.2f} fit no rule"

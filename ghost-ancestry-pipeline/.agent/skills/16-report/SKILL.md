@@ -31,4 +31,4 @@ If it fails:
 - 13-label-segments has not run: run the skills in order up to 13 first.
 - cannot find the repo folder: ask the user to start the agent from the working directory that contains .agent/skills/ and repo/.
 
-This is the last skill.
+Next skill: 17-compare-population

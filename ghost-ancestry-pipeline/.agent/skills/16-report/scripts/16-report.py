@@ -58,9 +58,39 @@ def work(step):
               ", ".join(f"{g} ({', '.join(v)})" for g, v in sorted(nh.items())) + "."]
     L += ["", f"Full gene list: `work/annotation/segment_genes.tsv` "
           f"({a.get('gene_overlaps', 0)} overlaps).", ""]
-    if a.get("fraction_in_published") is not None:
-        L += [f"{pct(a['fraction_in_published'])} of your ghost-labelled sequence overlaps ghost "
-              "tracts published with the paper.", ""]
+    bl = a.get("peaks_by_label") or {}
+    if bl:
+        L += ["## Do the ghost segments agree with the published data", ""]
+        if a.get("peaks_fraction") is not None:
+            L += [f"{pct(a['peaks_fraction'])} of your ghost-labelled sequence falls inside "
+                  f"regions where the paper reports ghost ancestry is enriched, against "
+                  f"{pct(a.get('peaks_fraction_expected_by_chance'))} expected if the same "
+                  f"segments sat at random positions "
+                  f"(enrichment {a.get('peaks_enrichment')}x, p = {a.get('peaks_p_value')}).", ""]
+        L += ["Every label scored against those same regions, which is what shows whether the "
+              "enrichment is about ghost ancestry or about archaic ancestry in general:", "",
+              "| label | segments | observed | by chance | enrichment | p |",
+              "|---|---|---|---|---|---|"]
+        for lab, v in sorted(bl.items()):
+            L.append(f"| {lab} | {v['n']} | {pct(v['observed_fraction'])} | "
+                     f"{pct(v['expected_fraction'])} | {v['enrichment']}x | {v['p_value']} |")
+        spec = a.get("ghost_enrichment_specific")
+        L += ["", ("**The Ghost enrichment is specific to Ghost segments** -- at least twice any "
+                   "other label's and not explained by chance. That is independent support, from "
+                   "a different dataset and method, that these segments carry ancestry the "
+                   "sequenced archaic genomes do not account for."
+                   if spec else
+                   "**The Ghost enrichment is not distinguishable from the other labels'.** "
+                   "Published ghost peaks are not random genome -- archaic sequence of any "
+                   "origin survives better there -- so an enrichment shared by every label "
+                   "shows where archaic ancestry is found, not that these segments are "
+                   "super-archaic. Treat the Ghost label as 'archaic, and indistinguishable "
+                   "between Neanderthal and Denisovan', which is what it measures."), ""]
+        if a.get("deserts_fraction") is not None:
+            L += [f"For contrast, {pct(a['deserts_fraction'])} falls in published ghost deserts "
+                  f"against {pct(a.get('deserts_fraction_expected_by_chance'))} by chance. "
+                  "Deserts cover most of the genome, so this comparison has little power either "
+                  "way.", ""]
 
     L += ["## How far to trust this", "",
           (f"- With {arg_name} genealogies, TRACE found "
